@@ -504,12 +504,19 @@ func newResourceMonitor(
 		cancel:              cancel,
 	}
 
+	// The working directory is where missing asset hashes are computed from. Offline previews skip that: the files
+	// may be build outputs that don't exist yet, and mock providers never read them.
+	workingDirectory := src.runinfo.Pwd
+	if IdentifiableUnknownsEnabled() {
+		workingDirectory = ""
+	}
+
 	// New up an engine RPC server.
 	resmon := &resmon{
 		diagnostics:            src.plugctx.Diag,
 		providers:              provs,
 		defaultProviders:       d,
-		workingDirectory:       src.runinfo.Pwd,
+		workingDirectory:       workingDirectory,
 		sourcePositions:        newSourcePositions(src.runinfo.ProjectRoot),
 		pendingTransforms:      map[string][]TransformFunction{},
 		pendingStateMigrations: map[string]pendingStateMigration{},
