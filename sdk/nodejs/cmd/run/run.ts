@@ -31,6 +31,7 @@ import { ResourceError, RunError } from "../../errors";
 import * as log from "../../log";
 import { Inputs } from "../../output";
 import { readPackageManifest, searchupPackageManifest } from "../../runtime/manifest";
+import { installOfflineGuards, startOfflineRecording, writeOfflineContext } from "../../runtime/offline";
 import * as settings from "../../runtime/settings";
 import * as stack from "../../runtime/stack";
 import * as tsutils from "../../tsutils";
@@ -383,6 +384,13 @@ export async function run(
             register("./hooks.js", url.pathToFileURL(__filename), {
                 data: options,
             });
+        } else if (hasLoaders && settings.isOffline()) {
+            // The program brings its own loader (e.g. `--import tsx`). ts-node's stack formatting would replace the
+            // loader's source maps, and offline previews place findings by those positions.
+            log.debug("Not registering ts-node: the program has its own loader");
+            // source-map-support (registered when the runtime starts) formats stacks itself and doesn't know the
+            // loader's in-memory source maps; Node's own formatting applies them.
+            Error.prepareStackTrace = undefined;
         } else {
             // We're not in ESM mode, or running an older version of ts-node.
             // Let ts-node deal with registration.
@@ -495,6 +503,10 @@ ${defaultErrorMessage(err)}`,
         const runProgramSpan = tracing.newSpan("language-runtime.runProgram");
 
         try {
+            // In an offline preview, the program's network calls and child processes are blocked and reported.
+            installOfflineGuards();
+            startOfflineRecording();
+
             let programExport: any;
 
             // We use dynamic import instead of require for projects using native ES modules instead of commonjs
@@ -603,6 +615,7 @@ ${defaultErrorMessage(err)}`,
 
     // Construct a `Stack` resource to represent the outputs of the program.
     const stackOutputs = await stack.runInPulumiStack(runProgram);
+    await writeOfflineContext(stackOutputs);
     span.end();
     return stackOutputs;
 }

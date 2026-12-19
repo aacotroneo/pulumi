@@ -258,6 +258,14 @@ export function isDryRun(): boolean {
 }
 
 /**
+ * Returns true if the program runs in an offline preview (`pulumi preview --offline`): there is no state and no
+ * cloud, providers are mocks, and values only a deployment could give are unknown. {@link isDryRun} is also true.
+ */
+export function isOffline(): boolean {
+    return process.env.PULUMI_OFFLINE === "true";
+}
+
+/**
  * Returns a promise that when resolved tells you if the resource monitor we are
  * connected to is able to support a particular feature.
  *

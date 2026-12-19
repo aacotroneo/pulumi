@@ -17,6 +17,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	pkgresource "github.com/pulumi/pulumi/pkg/v3/resource"
@@ -48,6 +49,7 @@ func analyzeResource(
 	if len(analyzers) == 0 {
 		return false, false, nil
 	}
+	r.Properties = policyView(r.Properties)
 
 	var invalidAtomic atomic.Bool
 	var sawErrorAtomic atomic.Bool
@@ -126,6 +128,12 @@ func resolveStackPolicyViolationURN(
 	inStack func(resource.URN) bool,
 ) resource.URN {
 	if inStack(diagURN) {
+		return diagURN
+	}
+	// In an offline preview a policy can place a finding on a line of code that isn't a resource's (a config read, an
+	// import): it reports on "<urn>#<file>:<line>".
+	base, _, located := strings.Cut(string(diagURN), "#")
+	if located && IdentifiableUnknownsEnabled() && inStack(resource.URN(base)) {
 		return diagURN
 	}
 	return rootStackURN

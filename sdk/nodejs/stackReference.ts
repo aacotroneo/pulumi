@@ -14,6 +14,7 @@
 
 import { all, Input, Output, output } from "./output";
 import { CustomResource, CustomResourceOptions } from "./resource";
+import { isPolicyScan, scanUnknown } from "./runtime/policyScan";
 
 /**
  * Manages a reference to a Pulumi stack. The referenced stack's outputs are
@@ -78,7 +79,10 @@ export class StackReference extends CustomResource {
         // Note that this is subtly different from "apply" here. A default "apply" will set the secret bit if any
         // of the inputs are a secret, and this.outputs is always a secret if it contains any secrets. We do this dance
         // so we can ensure that the Output we return is not needlessly tainted as a secret.
-        const value = all([output(name), this.outputs]).apply(([n, os]) => os[n]);
+        // Offline, a stack with no fixture has no outputs at all: each one is unknown, not undefined.
+        const value = all([output(name), this.outputs]).apply(([n, os]) =>
+            isPolicyScan() && Object.keys(os ?? {}).length === 0 ? scanUnknown() : os[n],
+        );
 
         // 'value' is an Output produced by our own `.apply` implementation.  So it's safe to
         // `.allResources!` on it.
@@ -101,6 +105,10 @@ export class StackReference extends CustomResource {
     public requireOutput(name: Input<string>): Output<any> {
         const value = all([output(this.name), output(name), this.outputs]).apply(([stackname, n, os]) => {
             if (!os.hasOwnProperty(n)) {
+                // Offline, another stack's outputs come from fixtures; one that isn't there is unknown.
+                if (isPolicyScan()) {
+                    return scanUnknown();
+                }
                 throw new Error(`Required output '${n}' does not exist on stack '${stackname}'.`);
             }
             return os[n];
@@ -175,6 +183,13 @@ export class StackReference extends CustomResource {
     }
 
     private async readOutputValue(callerName: string, outputName: string, required: boolean): Promise<[any, boolean]> {
+        if (isPolicyScan()) {
+            // During a policy scan, another stack's outputs come from a fixture; any other output is an unknown the
+            // program can still use.
+            const o = this.getOutput(outputName);
+            const [v, secret] = await Promise.all([o.promise(), o.isSecret]);
+            return [v === undefined ? scanUnknown() : v, secret];
+        }
         const out = required ? this.requireOutput(outputName) : this.getOutput(outputName);
         return Promise.all([out.promise(), out.isSecret]);
     }

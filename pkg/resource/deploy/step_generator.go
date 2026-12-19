@@ -3666,6 +3666,7 @@ func (sg *stepGenerator) AnalyzeResources(ctx context.Context) error {
 	analyzers := sg.deployment.analyzers
 
 	var resources []plugin.AnalyzerStackResource
+	var states []*pkgresource.State
 	// Don't bother building the resources slice if there are no analyzers.
 	if len(analyzers) != 0 {
 		var err error
@@ -3686,7 +3687,7 @@ func (sg *stepGenerator) AnalyzeResources(ctx context.Context) error {
 					Name: v.URN.Name(),
 					// Unlike Analyze, AnalyzeStack is called on the final outputs of each resource,
 					// to verify the final stack is in a compliant state.
-					Properties: resource.FromResourcePropertyMap(v.Outputs),
+					Properties: stackPolicyProperties(v),
 					Options: plugin.AnalyzerResourceOptions{
 						Protect:                 v.Protect,
 						IgnoreChanges:           v.IgnoreChanges,
@@ -3742,11 +3743,13 @@ func (sg *stepGenerator) AnalyzeResources(ctx context.Context) error {
 				}
 			}
 			resources = append(resources, res)
+			states = append(states, v)
 			return true
 		})
 		if err != nil {
 			return err
 		}
+		addOfflineStackContext(resources, states)
 	}
 
 	var sawError atomic.Bool
