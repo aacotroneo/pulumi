@@ -49,6 +49,7 @@ func analyzeResource(
 	if len(analyzers) == 0 {
 		return false, false, nil
 	}
+	r.Properties = policyView(r.Properties)
 
 	var invalidAtomic atomic.Bool
 	var sawErrorAtomic atomic.Bool

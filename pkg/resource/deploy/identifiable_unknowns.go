@@ -347,7 +347,39 @@ func stackPolicyProperties(v *pkgresource.State) property.Map {
 	if !IdentifiableUnknownsEnabled() {
 		return resource.FromResourcePropertyMap(v.Outputs)
 	}
-	return withStackOutputs(v.URN, v.Custom, resource.FromResourcePropertyMap(v.Inputs))
+	return policyView(withStackOutputs(v.URN, v.Custom, resource.FromResourcePropertyMap(v.Inputs)))
+}
+
+// offlineRefPattern matches text that names an unknown output: an identifiable unknown, or a string built from one.
+var offlineRefPattern = regexp.MustCompile(`output-[0-9a-f]{16}\.`)
+
+// policyView is what policies see of a resource's properties. With PULUMI_OFFLINE_REFS=unknown (an experiment, for
+// packs that don't know identifiable unknowns), each one is shown as a plain unknown, as a normal preview shows it.
+func policyView(m property.Map) property.Map {
+	if !IdentifiableUnknownsEnabled() || os.Getenv("PULUMI_OFFLINE_REFS") != "unknown" {
+		return m
+	}
+	return hideOfflineRefs(property.New(m)).AsMap()
+}
+
+func hideOfflineRefs(v property.Value) property.Value {
+	switch {
+	case v.IsString() && offlineRefPattern.MatchString(v.AsString()):
+		return property.New(property.Computed).WithSecret(v.IsSecret())
+	case v.IsMap():
+		out := map[string]property.Value{}
+		for k, e := range v.AsMap().All() {
+			out[k] = hideOfflineRefs(e)
+		}
+		return property.New(out).WithSecret(v.IsSecret())
+	case v.IsArray():
+		out := make([]property.Value, 0, v.AsArray().Len())
+		for _, e := range v.AsArray().All() {
+			out = append(out, hideOfflineRefs(e))
+		}
+		return property.New(out).WithSecret(v.IsSecret())
+	}
+	return v
 }
 
 // OfflineStackContext, when set in an offline preview, builds what stack policies see about the program on the root
