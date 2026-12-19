@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	pkgresource "github.com/pulumi/pulumi/pkg/v3/resource"
+	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/sig"
@@ -339,10 +340,36 @@ func DescribeOutputRefs(msg string) string {
 
 // stackPolicyProperties is what stack policies see of a resource: its outputs, and in an offline preview, its id and
 // the outputs other resources read, as identifiable unknowns.
+//
+// Nothing is deployed in an offline preview, so a resource's inputs are all there is to it (mock providers only echo
+// them back): stack policies see the inputs, for components too, whose outputs are what they register.
 func stackPolicyProperties(v *pkgresource.State) property.Map {
-	outputs := resource.FromResourcePropertyMap(v.Outputs)
 	if !IdentifiableUnknownsEnabled() {
-		return outputs
+		return resource.FromResourcePropertyMap(v.Outputs)
 	}
-	return withStackOutputs(v.URN, v.Custom, outputs)
+	return withStackOutputs(v.URN, v.Custom, resource.FromResourcePropertyMap(v.Inputs))
+}
+
+// OfflineStackContext, when set in an offline preview, builds what stack policies see about the program on the root
+// Stack resource, under "scan": where each resource was declared, its options, the program's config reads and
+// imports. It gets the stack's resources as the engine has them.
+var OfflineStackContext func(states []*pkgresource.State) map[string]any
+
+func addOfflineStackContext(resources []plugin.AnalyzerStackResource, states []*pkgresource.State) {
+	if OfflineStackContext == nil || !IdentifiableUnknownsEnabled() {
+		return
+	}
+	for i := range resources {
+		if resources[i].Type != resource.RootStackType {
+			continue
+		}
+		ctx := OfflineStackContext(states)
+		if ctx == nil {
+			return
+		}
+		m := resources[i].Properties.AsMap()
+		m["scan"] = resource.FromResourcePropertyValue(resource.NewPropertyValue(ctx))
+		resources[i].Properties = property.NewMap(m)
+		return
+	}
 }

@@ -18,6 +18,7 @@ import { InvokeOptions, InvokeOutputOptions } from "../invoke";
 import * as log from "../log";
 import { Inputs, Output } from "../output";
 import { debuggablePromise } from "./debuggable";
+import { offlineMocks, offlineNoteInvoke } from "./offline";
 import { isOffline, isPolicyScan, scanInvokeResult, scanPartial, scanUnknown } from "./policyScan";
 import {
     deserializeProperties,
@@ -206,6 +207,17 @@ async function invokeAsync(
         return { result, isKnown, containsSecrets: false, dependencies: [] };
     }
 
+    offlineNoteInvoke(tok);
+    // In an offline preview, the program's unit-test mocks (if the fixtures file names them) answer invokes first.
+    const mocks = offlineMocks();
+    if (mocks?.call && tok !== "pulumi:pulumi:getResource") {
+        const inputs = await serializeProperties(`offlineInvoke:${tok}`, props);
+        const result = await mocks.call({ token: tok, inputs, provider: undefined });
+        if (result !== undefined) {
+            return { result: scanPartial(result), isKnown: true, containsSecrets: false, dependencies: [] };
+        }
+    }
+
     const stackTrace = getStackTrace(0);
     const sourcePosition = getInvokeSourcePosition(stackTrace);
     const parentStackTraceHandle = getParentStackTraceHandle();
@@ -345,9 +357,13 @@ async function invokeAsync(
 
         // Finally propagate any other properties that were given to us as outputs.
         const deserialized = deserializeResponse(tok, resp);
+        // Offline, providers are mocks: an invoke with no fixture is unknown, and fields a fixture leaves out read as
+        // unknown instead of undefined.
+        if (isOffline() && Object.keys(deserialized.result ?? {}).length === 0) {
+            return { result: scanUnknown(), isKnown: false, containsSecrets: false, dependencies: flatDependencies };
+        }
         return {
-            // Offline, providers are mocks: fields a fixture leaves out read as unknown instead of undefined.
-            result: isOffline() ? scanPartial(deserialized.result ?? {}) : deserialized.result,
+            result: isOffline() ? scanPartial(deserialized.result) : deserialized.result,
             containsSecrets: deserialized.containsSecrets || inputsContainSecrets,
             dependencies: flatDependencies,
             isKnown: true,

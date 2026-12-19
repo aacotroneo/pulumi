@@ -102,6 +102,10 @@ export class StackReference extends CustomResource {
     public requireOutput(name: Input<string>): Output<any> {
         const value = all([output(this.name), output(name), this.outputs]).apply(([stackname, n, os]) => {
             if (!os.hasOwnProperty(n)) {
+                // Offline, another stack's outputs come from fixtures; one that isn't there is unknown.
+                if (isPolicyScan()) {
+                    return scanUnknown();
+                }
                 throw new Error(`Required output '${n}' does not exist on stack '${stackname}'.`);
             }
             return os[n];

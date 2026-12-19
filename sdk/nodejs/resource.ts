@@ -24,8 +24,9 @@ import {
     registerResourceOutputs,
     SourcePosition,
 } from "./runtime/resource";
+import { offlineNoteResource } from "./runtime/offline";
 import { unknownValue } from "./runtime/rpc";
-import { getProject, getStack } from "./runtime/settings";
+import { getProject, getStack, isOffline } from "./runtime/settings";
 import { ensureNotInStateMigration } from "./runtime/stateMigration";
 import { getStackResource } from "./runtime/state";
 import { getStackTrace } from "./runtime/stackTrace";
@@ -508,7 +509,12 @@ export abstract class Resource {
         //     new CustomResource (/path/to/resource.ts:678:90)
         //     new Bucket (/path/to/bucket.ts:987:65)
         //     <user code> (/path/to/index.ts:4:3)
-        const sourcePosition = stackTrace[3];
+        let sourcePosition = stackTrace[3];
+        // Offline, findings are placed by this position, so a class between the SDK and the program (a provider, a
+        // component from a package) doesn't count as the program's line: use the first frame outside node_modules.
+        if (isOffline() && sourcePosition?.uri.includes("/node_modules/")) {
+            sourcePosition = stackTrace.slice(3).find((f) => f && !f.uri.includes("/node_modules/")) ?? sourcePosition;
+        }
 
         if (opts.urn) {
             // This is a resource that already exists. Read its state from the engine.
@@ -527,6 +533,7 @@ export abstract class Resource {
             // resource's properties will be resolved asynchronously after the operation completes, so
             // that dependent computations resolve normally.  If we are just planning, on the other
             // hand, values will never resolve.
+            offlineNoteResource(t, name);
             registerResource(
                 this,
                 parent,

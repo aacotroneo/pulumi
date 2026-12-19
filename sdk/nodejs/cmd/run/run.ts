@@ -31,6 +31,7 @@ import { ResourceError, RunError } from "../../errors";
 import * as log from "../../log";
 import { Inputs } from "../../output";
 import { readPackageManifest, searchupPackageManifest } from "../../runtime/manifest";
+import { installOfflineGuards, startOfflineRecording, writeOfflineContext } from "../../runtime/offline";
 import * as settings from "../../runtime/settings";
 import * as stack from "../../runtime/stack";
 import * as tsutils from "../../tsutils";
@@ -495,6 +496,10 @@ ${defaultErrorMessage(err)}`,
         const runProgramSpan = tracing.newSpan("language-runtime.runProgram");
 
         try {
+            // In an offline preview, the program's network calls and child processes are blocked and reported.
+            installOfflineGuards();
+            startOfflineRecording();
+
             let programExport: any;
 
             // We use dynamic import instead of require for projects using native ES modules instead of commonjs
@@ -603,6 +608,7 @@ ${defaultErrorMessage(err)}`,
 
     // Construct a `Stack` resource to represent the outputs of the program.
     const stackOutputs = await stack.runInPulumiStack(runProgram);
+    await writeOfflineContext(stackOutputs);
     span.end();
     return stackOutputs;
 }

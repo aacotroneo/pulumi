@@ -24,6 +24,7 @@ export { Mocks, setMocks, MockResourceArgs, MockResourceResult, MockCallArgs, Mo
 
 export * from "./config";
 export * from "./invoke";
+export { offlineValue } from "./offline";
 export * from "./resource";
 export * from "./rpc";
 export * from "./settings";

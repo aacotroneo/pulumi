@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/blang/semver"
 	"gopkg.in/yaml.v3"
@@ -51,6 +53,16 @@ type Fixtures struct {
 	Invokes map[string]any `yaml:"invokes"`
 	// StackReferences are other stacks' outputs, by stack name (in full, or its trailing segments).
 	StackReferences map[string]any `yaml:"stackReferences"`
+	// Values are what the program's own side effects would give, for pulumi.runtime.offlineValue(name, ...).
+	Values map[string]any `yaml:"values"`
+	// Mocks names a module with the program's unit-test mocks (as for pulumi.runtime.setMocks); its `call` answers
+	// invokes before the fixtures do.
+	Mocks string `yaml:"mocks"`
+	// AllowNetwork lets the program make network calls and start processes.
+	AllowNetwork bool `yaml:"allowNetwork"`
+	// Providers is "mock" (the default: inputs pass through) or "check": the real provider's Check fills in
+	// defaults and generated names when its plugin is installed. Nothing else of the real provider runs.
+	Providers string `yaml:"providers"`
 }
 
 // ReadFixtures reads a fixtures file. A missing file is no fixtures.
@@ -77,6 +89,9 @@ type Report struct {
 	StackRefsFixture   map[string]int
 	StackRefsUnknown   map[string]int
 	Components         map[string]int
+	Blocked            map[string]int
+	CheckUsed          map[string]int
+	CheckUnavailable   map[string]int
 }
 
 func NewReport() *Report {
@@ -86,6 +101,9 @@ func NewReport() *Report {
 		StackRefsFixture:   map[string]int{},
 		StackRefsUnknown:   map[string]int{},
 		Components:         map[string]int{},
+		Blocked:            map[string]int{},
+		CheckUsed:          map[string]int{},
+		CheckUnavailable:   map[string]int{},
 	}
 }
 
@@ -104,19 +122,51 @@ func (r *Report) Lines() []string {
 		if len(m) == 0 {
 			return
 		}
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		lines = append(lines, title+": "+strings.Join(keys, ", "))
+		lines = append(lines, title+": "+strings.Join(sortedKeys(m), ", "))
 	}
 	section("Invokes answered from fixtures", r.InvokesWithFixture)
 	section("Invokes with no fixture (results unknown)", r.InvokesUnknown)
 	section("Stack references answered from fixtures", r.StackRefsFixture)
 	section("Stack references with no fixture (outputs unknown)", r.StackRefsUnknown)
 	section("Components from plugins (shown without their children)", r.Components)
+	section("Providers whose real Check ran", r.CheckUsed)
+	section("Providers whose real Check couldn't run (mocked)", r.CheckUnavailable)
+	if len(r.Blocked) > 0 {
+		keys := sortedKeys(r.Blocked)
+		lines = append(lines, "Blocked program side effects:")
+		for _, k := range keys {
+			lines = append(lines, "  "+k)
+		}
+	}
 	return lines
+}
+
+// AddBlocked records a side effect the program's SDK blocked, from its "offline: blocked ..." warning.
+func (r *Report) AddBlocked(what string) { r.add(r.Blocked, what) }
+
+// Summary is the report as data, for --json.
+func (r *Report) Summary() map[string][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return map[string][]string{
+		"invokesFromFixtures":         sortedKeys(r.InvokesWithFixture),
+		"invokesUnknown":              sortedKeys(r.InvokesUnknown),
+		"stackReferencesFromFixtures": sortedKeys(r.StackRefsFixture),
+		"stackReferencesUnknown":      sortedKeys(r.StackRefsUnknown),
+		"componentsWithoutChildren":   sortedKeys(r.Components),
+		"blocked":                     sortedKeys(r.Blocked),
+		"providerCheck":               sortedKeys(r.CheckUsed),
+		"providerCheckUnavailable":    sortedKeys(r.CheckUnavailable),
+	}
+}
+
+func sortedKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Host wraps a real plugin host (for language runtimes and policy packs) and replaces every provider with a mock.
@@ -133,7 +183,125 @@ func NewHost(inner plugin.Host, fixtures *Fixtures, report *Report) *Host {
 func (h *Host) Provider(
 	ctx *plugin.Context, descriptor workspace.PluginDescriptor, e env.Env,
 ) (plugin.Provider, error) {
-	return h.newProvider(descriptor.Name, descriptor.Version), nil
+	mock := h.newProvider(descriptor.Name, descriptor.Version)
+	if h.fixtures.Providers != "check" || h.Host == nil {
+		return mock, nil
+	}
+	real, err := h.Host.Provider(ctx, descriptor, e)
+	if err != nil || real == nil {
+		h.report.add(h.report.CheckUnavailable, descriptor.Name)
+		return mock, nil
+	}
+	return &checkingProvider{Provider: mock, real: real, name: descriptor.Name, report: h.report}, nil
+}
+
+// checkingProvider is a mock provider whose Check is the real provider's: defaults, generated names and validation
+// come from the provider, and nothing that would reach the cloud runs (no Configure, Create, Read or Invoke). If the
+// real Check fails, the mock's is used and the provider is reported.
+type checkingProvider struct {
+	*deploytest.Provider
+	real   plugin.Provider
+	name   string
+	report *Report
+	failed bool
+	config property.Map
+}
+
+// checkTimeout bounds each call to the real provider: a provider that waits on the cloud falls back to the mock.
+const checkTimeout = 10 * time.Second
+
+// offlineProviderConfig is what lets a provider configure without credentials or network. Only AWS is known here
+// (a POC); other providers are configured as they are.
+func offlineProviderConfig(name string, inputs property.Map) property.Map {
+	if name != "aws" {
+		return inputs
+	}
+	m := inputs.AsMap()
+	for k, v := range map[string]property.Value{
+		"skipCredentialsValidation": property.New("true"),
+		"skipRequestingAccountId":   property.New("true"),
+		"skipMetadataApiCheck":      property.New("true"),
+		"skipRegionValidation":      property.New("true"),
+		"accessKey":                 property.New("offline"),
+		"secretKey":                 property.New("offline"),
+		"region":                    property.New("us-east-1"),
+	} {
+		if _, has := m[k]; !has {
+			m[k] = v
+		}
+	}
+	return property.NewMap(m)
+}
+
+func (p *checkingProvider) fail() {
+	if !p.failed {
+		p.failed = true
+		p.report.add(p.report.CheckUnavailable, p.name)
+	}
+}
+
+func (p *checkingProvider) CheckConfig(
+	ctx context.Context, req plugin.CheckConfigRequest,
+) (plugin.CheckConfigResponse, error) {
+	real := req
+	real.News = offlineProviderConfig(p.name, req.News)
+	tctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	resp, err := p.real.CheckConfig(tctx, real)
+	if err != nil || len(resp.Failures) > 0 {
+		p.fail()
+		return p.Provider.CheckConfig(ctx, req)
+	}
+	p.config = resp.Properties
+	return p.Provider.CheckConfig(ctx, req)
+}
+
+func (p *checkingProvider) Configure(
+	ctx context.Context, req plugin.ConfigureRequest,
+) (plugin.ConfigureResponse, error) {
+	if !p.failed {
+		real := req
+		real.Inputs = offlineProviderConfig(p.name, req.Inputs)
+		if p.config.Len() > 0 {
+			real.Inputs = offlineProviderConfig(p.name, p.config)
+		}
+		tctx, cancel := context.WithTimeout(ctx, checkTimeout)
+		_, err := p.real.Configure(tctx, real)
+		cancel()
+		if err != nil {
+			p.fail()
+		}
+	}
+	return p.Provider.Configure(ctx, req)
+}
+
+func (p *checkingProvider) Check(ctx context.Context, req plugin.CheckRequest) (plugin.CheckResponse, error) {
+	if !p.failed {
+		// The provider gets real unknowns where the engine named outputs, so it doesn't validate the names; they're
+		// put back in its result.
+		real := req
+		real.NewInputs = withRefsUnknown(req.NewInputs)
+		tctx, cancel := context.WithTimeout(ctx, checkTimeout)
+		resp, err := p.real.Check(tctx, real)
+		cancel()
+		if err == nil {
+			p.report.add(p.report.CheckUsed, p.name)
+			resp.Properties = restoreRefs(property.New(req.NewInputs), property.New(resp.Properties)).AsMap()
+			return resp, nil
+		}
+		p.fail()
+	}
+	return p.Provider.Check(ctx, req)
+}
+
+func (p *checkingProvider) GetSchema(
+	ctx context.Context, req plugin.GetSchemaRequest,
+) (plugin.GetSchemaResponse, error) {
+	return p.real.GetSchema(ctx, req)
+}
+
+func (p *checkingProvider) Close() error {
+	return p.real.Close()
 }
 
 func (h *Host) ProviderFromPath(ctx *plugin.Context, path string, e env.Env) (plugin.Provider, error) {
@@ -149,7 +317,7 @@ func (h *Host) ResolvePlugin(ctx *plugin.Context, spec workspace.PluginDescripto
 	return h.Host.ResolvePlugin(ctx, spec)
 }
 
-func (h *Host) newProvider(name string, version *semver.Version) plugin.Provider {
+func (h *Host) newProvider(name string, version *semver.Version) *deploytest.Provider {
 	v := semver.Version{Major: 1}
 	if version != nil {
 		v = *version
@@ -243,4 +411,57 @@ func (c *BackendClient) GetStackResourceOutputs(ctx context.Context, stackName s
 
 func toPropertyMap(m map[string]any) property.Map {
 	return resource.FromResourcePropertyMap(resource.NewPropertyMapFromMap(m))
+}
+
+var refPattern = regexp.MustCompile(`output-[0-9a-f]{16}\.`)
+
+// withRefsUnknown replaces every string that names an unknown output (an identifiable unknown, or text built from
+// one) with a plain unknown.
+func withRefsUnknown(m property.Map) property.Map {
+	return unknownRefs(property.New(m)).AsMap()
+}
+
+func unknownRefs(v property.Value) property.Value {
+	switch {
+	case v.IsString() && refPattern.MatchString(v.AsString()):
+		return property.New(property.Computed).WithSecret(v.IsSecret())
+	case v.IsMap():
+		out := map[string]property.Value{}
+		for k, e := range v.AsMap().All() {
+			out[k] = unknownRefs(e)
+		}
+		return property.New(out).WithSecret(v.IsSecret())
+	case v.IsArray():
+		out := make([]property.Value, 0, v.AsArray().Len())
+		for _, e := range v.AsArray().All() {
+			out = append(out, unknownRefs(e))
+		}
+		return property.New(out).WithSecret(v.IsSecret())
+	}
+	return v
+}
+
+// restoreRefs puts the original output names back where the provider's result has the unknowns they became.
+func restoreRefs(orig, got property.Value) property.Value {
+	switch {
+	case orig.IsString() && refPattern.MatchString(orig.AsString()):
+		return orig
+	case orig.IsMap() && got.IsMap():
+		out := got.AsMap().AsMap()
+		for k, e := range orig.AsMap().All() {
+			if g, ok := out[k]; ok {
+				out[k] = restoreRefs(e, g)
+			} else if e.IsString() && refPattern.MatchString(e.AsString()) {
+				out[k] = e
+			}
+		}
+		return property.New(out).WithSecret(got.IsSecret())
+	case orig.IsArray() && got.IsArray() && orig.AsArray().Len() == got.AsArray().Len():
+		out := make([]property.Value, 0, got.AsArray().Len())
+		for i, g := range got.AsArray().All() {
+			out = append(out, restoreRefs(orig.AsArray().Get(i), g))
+		}
+		return property.New(out).WithSecret(got.IsSecret())
+	}
+	return got
 }

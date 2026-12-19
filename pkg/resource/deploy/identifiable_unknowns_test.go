@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/sig"
 	"github.com/pulumi/pulumi/sdk/v3/go/property"
 )
@@ -92,4 +93,16 @@ func TestRewriteIdentifiableUnknownsUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, rewriteIdentifiableUnknowns(obj))
 	assert.Nil(t, rewriteIdentifiableUnknowns(nil))
+}
+
+func TestLocatedStackViolations(t *testing.T) {
+	stack := resource.URN("urn:pulumi:dev::proj::pulumi:pulumi:Stack::proj-dev")
+	inStack := func(u resource.URN) bool { return u == stack }
+
+	t.Setenv("PULUMI_OFFLINE", "")
+	assert.Equal(t, stack, resolveStackPolicyViolationURN(stack+"#index.ts:3", stack, inStack))
+
+	t.Setenv("PULUMI_OFFLINE", "true")
+	assert.Equal(t, stack+"#index.ts:3", resolveStackPolicyViolationURN(stack+"#index.ts:3", stack, inStack))
+	assert.Equal(t, stack, resolveStackPolicyViolationURN("urn:pulumi:dev::proj::x:y:Z::gone", stack, inStack))
 }

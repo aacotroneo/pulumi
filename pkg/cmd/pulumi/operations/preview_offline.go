@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/esc"
 	"github.com/spf13/cobra"
@@ -49,6 +50,7 @@ import (
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource/config"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/tokens"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/cmdutil"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
@@ -125,6 +127,10 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 	// Programs can tell they're offline, and nothing may download plugins.
 	_ = os.Setenv("PULUMI_OFFLINE", "true")
 	_ = os.Setenv("PULUMI_DISABLE_AUTOMATIC_PLUGIN_ACQUISITION", "true")
+	// Type errors are the compiler's job; offline previews only need to run the program.
+	if _, set := os.LookupEnv("PULUMI_NODEJS_TRANSPILE_ONLY"); !set {
+		_ = os.Setenv("PULUMI_NODEJS_TRANSPILE_ONLY", "true")
+	}
 
 	fixturesFile := a.fixturesFile
 	if fixturesFile == "" {
@@ -133,6 +139,26 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 	fixtures, err := offline.ReadFixtures(fixturesFile)
 	if err != nil {
 		return err
+	}
+
+	// What the program's SDK needs from the fixtures: values for offlineValue, unit-test mocks, and whether the program
+	// may reach the network.
+	if len(fixtures.Values) > 0 {
+		b, err := json.Marshal(fixtures.Values)
+		if err != nil {
+			return fmt.Errorf("fixtures values: %w", err)
+		}
+		_ = os.Setenv("PULUMI_OFFLINE_VALUES", string(b))
+	}
+	if fixtures.Mocks != "" {
+		mocks := fixtures.Mocks
+		if !filepath.IsAbs(mocks) {
+			mocks = filepath.Join(filepath.Dir(fixturesFile), mocks)
+		}
+		_ = os.Setenv("PULUMI_OFFLINE_MOCKS", mocks)
+	}
+	if fixtures.AllowNetwork {
+		_ = os.Setenv("PULUMI_OFFLINE_ALLOW_NETWORK", "true")
 	}
 
 	name := a.stackName
@@ -212,6 +238,21 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 		return fmt.Errorf("getting autonaming config: %w", err)
 	}
 
+	// What the program's SDK records about the program, for policies that check code: stack policies see it on the
+	// root Stack resource.
+	sdkContext, err := os.CreateTemp("", "pulumi-offline-context-*.json")
+	if err != nil {
+		return err
+	}
+	contract.IgnoreClose(sdkContext)
+	defer os.Remove(sdkContext.Name())
+	_ = os.Setenv("PULUMI_OFFLINE_CONTEXT_FILE", sdkContext.Name())
+	builder := &offline.ContextBuilder{
+		Project: a.proj, Root: a.root, Stack: stackName.String(), StackConfigPath: path, SDKFile: sdkContext.Name(),
+	}
+	deploy.OfflineStackContext = builder.Build
+	defer func() { deploy.OfflineStackContext = nil }()
+
 	report := offline.NewReport()
 	opts := a.engineOpts
 	opts.Autonamer = autonamer
@@ -243,7 +284,13 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 	out := a.cmd.OutOrStdout()
 	displayOpts := a.displayOpts
 	displayOpts.SuppressPermalink = true
-	if !displayOpts.JSONDisplay && !displayOpts.SummaryJSON {
+	// With --json, the offline report replaces the preview's own JSON.
+	jsonReport := displayOpts.JSONDisplay || displayOpts.SummaryJSON
+	if jsonReport {
+		displayOpts.JSONDisplay, displayOpts.SummaryJSON = false, false
+		displayOpts.IsInteractive, displayOpts.SuppressProgress = false, true
+		displayOpts.Stdout, displayOpts.Stderr = io.Discard, io.Discard
+	} else {
 		fmt.Fprint(out, displayOpts.Color.Colorize(
 			colors.SpecHeadline+fmt.Sprintf("Previewing offline (%s):", stackName)+colors.Reset+"\n"))
 	}
@@ -265,7 +312,9 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 	engineEvents := make(chan engine.Event)
 	scope := backend.CancellationScopes.NewScope(ctx, engineEvents, true)
 	eventsDone := make(chan bool)
-	findings := &offlineFindings{positions: map[resource.URN]string{}}
+	findings := &offlineFindings{
+		positions: map[resource.URN]string{}, resources: map[resource.URN]bool{}, errors: []string{}, report: report,
+	}
 	go func() {
 		for e := range engineEvents {
 			e = findings.observe(e)
@@ -283,7 +332,9 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 		BackendClient:   offline.NewBackendClient(fixtures, report),
 		SnapshotManager: backend.NewSnapshotManager(backend.DiscardPersister{}, nil, nil, nil),
 	}
+	start := time.Now()
 	_, _, updateErr := engine.Update(update, engineCtx, opts, true)
+	took := time.Since(start)
 
 	<-displayDone
 	scope.Close()
@@ -294,7 +345,11 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 		close(importEvents)
 	}
 
-	if !displayOpts.JSONDisplay && !displayOpts.SummaryJSON {
+	if jsonReport {
+		if err := findings.writeJSON(out, stackName.String(), a.proj.Name.String(), took); err != nil {
+			return err
+		}
+	} else {
 		findings.print(out, displayOpts.Color)
 		lines := report.Lines()
 		if len(lines) > 0 {
@@ -322,17 +377,26 @@ func runOfflinePreview(ctx context.Context, a offlinePreviewArgs) error {
 	return nil
 }
 
-// offlineFindings places each policy finding at the line that declared its resource, and names identifiable
-// unknowns in messages by the output they stand for.
+// offlineFindings collects what an offline preview found: policy findings placed at the line that declared their
+// resource (with identifiable unknowns named by the output they stand for), errors, and the side effects the
+// program's SDK blocked.
 type offlineFindings struct {
 	mu        sync.Mutex
+	report    *offline.Report
 	positions map[resource.URN]string
+	resources map[resource.URN]bool
 	list      []engine.PolicyViolationEventPayload
+	errors    []string
 }
+
+const offlineBlockedPrefix = "offline: blocked "
 
 func (f *offlineFindings) observe(e engine.Event) engine.Event {
 	switch p := e.Payload().(type) {
 	case engine.ResourcePreEventPayload:
+		f.mu.Lock()
+		f.resources[p.Metadata.URN] = true
+		f.mu.Unlock()
 		if n := p.Metadata.New; n != nil && n.State != nil && n.State.SourcePosition != "" {
 			f.mu.Lock()
 			f.positions[p.Metadata.URN] = n.State.SourcePosition
@@ -344,11 +408,21 @@ func (f *offlineFindings) observe(e engine.Event) engine.Event {
 		f.list = append(f.list, p)
 		f.mu.Unlock()
 		return engine.NewEvent(p)
+	case engine.DiagEventPayload:
+		msg := strings.TrimSpace(colors.Never.Colorize(p.Message))
+		if rest, ok := strings.CutPrefix(msg, offlineBlockedPrefix); ok {
+			what, _, _ := strings.Cut(rest, ";")
+			f.report.AddBlocked(what)
+		} else if p.Severity == diag.Error && !p.Ephemeral {
+			f.mu.Lock()
+			f.errors = append(f.errors, msg)
+			f.mu.Unlock()
+		}
 	}
 	return e
 }
 
-// location turns a source position ("project:///src/app.ts#12,5") into "src/app.ts:12".
+// offlineLocation turns a source position ("project:///src/app.ts#12,5") into "src/app.ts:12".
 func offlineLocation(pos string) string {
 	pos = strings.TrimPrefix(pos, "project:///")
 	path, frag, _ := strings.Cut(pos, "#")
@@ -357,6 +431,23 @@ func offlineLocation(pos string) string {
 		return path
 	}
 	return path + ":" + line
+}
+
+// isUndecided is true for the result a policy reports when it reads a value only a deployment knows.
+func isUndecided(p engine.PolicyViolationEventPayload) bool {
+	return strings.Contains(p.Message, "can't run policy")
+}
+
+// where places a finding: a policy can point at a line itself ("<urn>#file:line"), else it's the line that declared
+// the resource; findings on the stack have no line.
+func (f *offlineFindings) where(urn resource.URN) (resource.URN, string) {
+	if base, loc, ok := strings.Cut(string(urn), "#"); ok {
+		return resource.URN(base), loc
+	}
+	if pos, ok := f.positions[urn]; ok && urn.Type() != resource.RootStackType {
+		return urn, offlineLocation(pos)
+	}
+	return urn, ""
 }
 
 func (f *offlineFindings) print(out io.Writer, color colors.Colorization) {
@@ -368,12 +459,15 @@ func (f *offlineFindings) print(out io.Writer, color colors.Colorization) {
 	type row struct{ loc, text string }
 	rows := make([]row, 0, len(f.list))
 	for _, p := range f.list {
-		loc := "(stack)"
-		if pos, ok := f.positions[p.ResourceURN]; ok && p.ResourceURN.Type() != resource.RootStackType {
-			loc = offlineLocation(pos)
+		urn, loc := f.where(p.ResourceURN)
+		if loc == "" {
+			loc = "(stack)"
 		}
-		text := fmt.Sprintf("[%s] %s  %s", p.EnforcementLevel, p.PolicyName, p.ResourceURN.Name())
-		rows = append(rows, row{loc, text})
+		level := string(p.EnforcementLevel)
+		if isUndecided(p) {
+			level = "undecided"
+		}
+		rows = append(rows, row{loc, fmt.Sprintf("[%s] %s  %s", level, p.PolicyName, urn.Name())})
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		pi, li := splitLocation(rows[i].loc)
@@ -390,11 +484,65 @@ func (f *offlineFindings) print(out io.Writer, color colors.Colorization) {
 	fmt.Fprintln(out)
 }
 
+type offlineJSONFinding struct {
+	URN               string `json:"urn"`
+	Type              string `json:"type"`
+	Name              string `json:"name"`
+	File              string `json:"file,omitempty"`
+	Line              int    `json:"line,omitempty"`
+	PolicyPack        string `json:"policyPack"`
+	PolicyPackVersion string `json:"policyPackVersion"`
+	Policy            string `json:"policy"`
+	EnforcementLevel  string `json:"enforcementLevel"`
+	Severity          string `json:"severity,omitempty"`
+	Message           string `json:"message"`
+}
+
+func (f *offlineFindings) writeJSON(out io.Writer, stack, project string, took time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	findings, undecided := []offlineJSONFinding{}, []offlineJSONFinding{}
+	for _, p := range f.list {
+		urn, loc := f.where(p.ResourceURN)
+		file, line := splitLocation(loc)
+		j := offlineJSONFinding{
+			URN: string(urn), File: file, Line: line,
+			PolicyPack: p.PolicyPackName, PolicyPackVersion: p.PolicyPackVersion, Policy: p.PolicyName,
+			EnforcementLevel: string(p.EnforcementLevel), Severity: string(p.Severity),
+			Message: strings.TrimSpace(colors.Never.Colorize(p.Message)),
+		}
+		if urn.IsValid() {
+			j.Type, j.Name = string(urn.Type()), urn.Name()
+		}
+		if isUndecided(p) {
+			undecided = append(undecided, j)
+		} else {
+			findings = append(findings, j)
+		}
+	}
+	doc := map[string]any{
+		"stack":     stack,
+		"project":   project,
+		"resources": len(f.resources),
+		"findings":  findings,
+		"undecided": undecided,
+		"offline":   f.report.Summary(),
+		"errors":    f.errors,
+		"timingMs":  took.Milliseconds(),
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(doc)
+}
+
 func splitLocation(loc string) (string, int) {
-	path, line, ok := strings.Cut(loc, ":")
-	if !ok {
+	i := strings.LastIndex(loc, ":")
+	if i < 0 {
 		return loc, 0
 	}
-	n, _ := strconv.Atoi(line)
-	return path, n
+	n, err := strconv.Atoi(loc[i+1:])
+	if err != nil {
+		return loc, 0
+	}
+	return loc[:i], n
 }
