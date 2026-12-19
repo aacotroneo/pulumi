@@ -356,6 +356,10 @@ func NewPreviewCmd(hm *hints.Manager) *cobra.Command {
 	var skipPluginPreInstall bool
 	var ignoreProtect bool
 
+	// Flags for offline previews.
+	var offlineMode bool
+	var fixturesFile string
+
 	// Flags for Neo.
 	var neoEnabled bool
 	var neoTaskOnFailure bool
@@ -444,6 +448,44 @@ func NewPreviewCmd(hm *hints.Manager) *cobra.Command {
 				displayOpts.SuppressPermalink = true
 			} else {
 				displayOpts.SuppressPermalink = false
+			}
+
+			if offlineMode {
+				if remoteArgs.Remote {
+					return errors.New("--remote can't be used with --offline")
+				}
+				if err := validatePolicyPackConfig(policyPackPaths, policyPackConfigPaths); err != nil {
+					return err
+				}
+				displayOpts.ShowPolicyExceptions = showPolicyExceptions
+				return runOfflinePreview(ctx, offlinePreviewArgs{
+					cmd:                  cmd,
+					proj:                 proj,
+					root:                 root,
+					stackName:            stackName,
+					configFile:           configFile,
+					configArray:          configArray,
+					configPath:           configPath,
+					fixturesFile:         fixturesFile,
+					skipConfigValidation: skipConfigValidation,
+					importFilePath:       importFilePath,
+					displayOpts:          displayOpts,
+					engineOpts: engine.UpdateOptions{
+						HintRecorder:              hm.RecordProviderHint,
+						LocalPolicyPacks:          engine.MakeLocalPolicyPacks(policyPackPaths, policyPackConfigPaths),
+						Parallel:                  parallel,
+						Debug:                     debug,
+						ShowSecrets:               showSecrets,
+						DisableResourceReferences: env.DisableResourceReferences.Value(),
+						DisableOutputValues:       env.DisableOutputValues.Value(),
+						Targets:                   deploy.NewUrnTargets(targets),
+						TargetDependents:          targetDependents,
+						Excludes:                  deploy.NewUrnTargets(excludes),
+						ExcludeDependents:         excludeDependents,
+						Experimental:              env.Experimental.Value(),
+						AttachDebugger:            attachDebugger,
+					},
+				})
 			}
 
 			if remoteArgs.Remote {
@@ -696,6 +738,13 @@ func NewPreviewCmd(hm *hints.Manager) *cobra.Command {
 	cmd.PersistentFlags().BoolVarP(
 		&debug, "debug", "d", false,
 		"Print detailed debugging output during resource operations")
+	cmd.PersistentFlags().BoolVar(
+		&offlineMode, "offline", false,
+		"Preview with no state, no backend login and no cloud credentials: providers are mocks, and policy packs "+
+			"run on what the program declares")
+	cmd.PersistentFlags().StringVar(
+		&fixturesFile, "fixtures", "",
+		"With --offline, the fixtures file for config, invokes and stack references (default PulumiOffline.yaml)")
 	cmd.PersistentFlags().BoolVar(
 		&expectNop, "expect-no-changes", false,
 		"Return an error if any changes are proposed by this preview")

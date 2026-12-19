@@ -18,6 +18,7 @@ import { InvokeOptions, InvokeOutputOptions } from "../invoke";
 import * as log from "../log";
 import { Inputs, Output } from "../output";
 import { debuggablePromise } from "./debuggable";
+import { isOffline, isPolicyScan, scanInvokeResult, scanPartial, scanUnknown } from "./policyScan";
 import {
     deserializeProperties,
     isRpcSecret,
@@ -198,6 +199,13 @@ async function invokeAsync(
     containsSecrets: boolean;
     dependencies: Resource[];
 }> {
+    // During a policy scan no provider runs: an invoke returns its fixture, or else an unknown the program can
+    // keep using.
+    if (process.env.PULUMI_POLICY_SCAN && tok !== "pulumi:pulumi:getResource") {
+        const { result, isKnown } = scanInvokeResult(tok);
+        return { result, isKnown, containsSecrets: false, dependencies: [] };
+    }
+
     const stackTrace = getStackTrace(0);
     const sourcePosition = getInvokeSourcePosition(stackTrace);
     const parentStackTraceHandle = getParentStackTraceHandle();
@@ -338,7 +346,8 @@ async function invokeAsync(
         // Finally propagate any other properties that were given to us as outputs.
         const deserialized = deserializeResponse(tok, resp);
         return {
-            result: deserialized.result,
+            // Offline, providers are mocks: fields a fixture leaves out read as unknown instead of undefined.
+            result: isOffline() ? scanPartial(deserialized.result ?? {}) : deserialized.result,
             containsSecrets: deserialized.containsSecrets || inputsContainSecrets,
             dependencies: flatDependencies,
             isKnown: true,
@@ -470,6 +479,10 @@ function callAsync<T>(
 }> {
     const label = `Calling function: tok=${tok}`;
     log.debug(label + (excessiveDebugOutput ? `, props=${JSON.stringify(props)}` : ``));
+    if (isPolicyScan()) {
+        // No provider constructs components during a policy scan, so their methods return unknowns.
+        return Promise.resolve({ result: scanUnknown(), isKnown: false, containsSecrets: false, dependencies: [] });
+    }
 
     return debuggablePromise(
         Promise.resolve().then(async () => {

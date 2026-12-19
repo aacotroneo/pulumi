@@ -2561,6 +2561,11 @@ func (rm *resmon) RegisterResource(ctx context.Context,
 		deleteBeforeReplace = &req.DeleteBeforeReplace
 	}
 
+	if IdentifiableUnknownsEnabled() {
+		if obj := rewriteIdentifiableUnknowns(req.GetObject()); obj != nil {
+			req.Object = obj
+		}
+	}
 	rawProps, err := propertyrpc.Unmarshal(req.GetObject())
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal properties: %w", err)

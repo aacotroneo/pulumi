@@ -1,0 +1,4 @@
+component: cli/preview
+kind: feature
+body: Add `pulumi preview --offline` to preview a program and run its policy packs with no state, backend login or cloud credentials
+time: 2026-12-18T21:00:00.000000-03:00
