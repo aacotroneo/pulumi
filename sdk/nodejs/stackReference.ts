@@ -79,7 +79,10 @@ export class StackReference extends CustomResource {
         // Note that this is subtly different from "apply" here. A default "apply" will set the secret bit if any
         // of the inputs are a secret, and this.outputs is always a secret if it contains any secrets. We do this dance
         // so we can ensure that the Output we return is not needlessly tainted as a secret.
-        const value = all([output(name), this.outputs]).apply(([n, os]) => os[n]);
+        // Offline, a stack with no fixture has no outputs at all: each one is unknown, not undefined.
+        const value = all([output(name), this.outputs]).apply(([n, os]) =>
+            isPolicyScan() && Object.keys(os ?? {}).length === 0 ? scanUnknown() : os[n],
+        );
 
         // 'value' is an Output produced by our own `.apply` implementation.  So it's safe to
         // `.allResources!` on it.

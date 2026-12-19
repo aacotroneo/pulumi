@@ -384,6 +384,13 @@ export async function run(
             register("./hooks.js", url.pathToFileURL(__filename), {
                 data: options,
             });
+        } else if (hasLoaders && settings.isOffline()) {
+            // The program brings its own loader (e.g. `--import tsx`). ts-node's stack formatting would replace the
+            // loader's source maps, and offline previews place findings by those positions.
+            log.debug("Not registering ts-node: the program has its own loader");
+            // source-map-support (registered when the runtime starts) formats stacks itself and doesn't know the
+            // loader's in-memory source maps; Node's own formatting applies them.
+            Error.prepareStackTrace = undefined;
         } else {
             // We're not in ESM mode, or running an older version of ts-node.
             // Let ts-node deal with registration.
